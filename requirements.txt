@@ -1,0 +1,40 @@
+# YOLO11-HODB Python dependencies
+#
+# Pin only the lower bounds we have actually validated against; the
+# package itself does not impose strict upper bounds. If you encounter
+# a regression with newer versions, please open an issue.
+
+# Core deep-learning stack (paper: PyTorch 2.1 + Python 3.10)
+torch>=2.1
+torchvision>=0.16
+
+# Ultralytics YOLO framework — provides YOLO11 backbone, parse_model,
+# trainer/validator/predictor. We extend it with our HODB modules.
+ultralytics>=8.3.0
+
+# General scientific stack
+numpy>=1.24
+scipy>=1.11
+pandas>=2.0
+
+# Data I/O and image processing
+opencv-python>=4.9
+Pillow>=10.0
+pyyaml>=6.0
+
+# Plotting and visualisation
+matplotlib>=3.8
+seaborn>=0.13
+
+# Optional but recommended
+tqdm>=4.66
+psutil>=5.9
+einops>=0.7         # neat tensor reshapes inside modules
+tensorboard>=2.15   # training curves
+
+# Export / deployment helpers (optional)
+onnx>=1.15
+onnxruntime>=1.17
+
+# Tests (development only)
+pytest>=7.4

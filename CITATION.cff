@@ -1,0 +1,47 @@
+cff-version: 1.2.0
+title: >-
+  YOLO11-HODB: Real-time on-tree grading of Korla fragrant pears via
+  a shared ordinal–anomaly descriptor field
+message: >-
+  If you use this software or the accompanying KPR-3 dataset,
+  please cite the following work.
+type: software
+authors:
+  - given-names: Anonymous
+license: AGPL-3.0
+repository-code: 'https://github.com/YOUR_GITHUB_USER/YOLO11-HODB'
+abstract: >-
+  On-tree grading of Korla fragrant pears (Pyrus sinkiangensis Yü)
+  requires a single lightweight network to deliver two heterogeneous
+  decisions in parallel before robotic picking: an ordinal A/B grade
+  and a Grade-C surface-defect anomaly. We address this conflict by
+  shifting what is shared from features to priors. An ordinal–anomaly
+  module at a shallow backbone stage produces a three-channel
+  descriptor field through a variational information bottleneck with
+  a structured Kullback–Leibler prior that anchors A, B, C and
+  background to distinct regions of latent space. Four downstream
+  modules consume the same descriptor field through four independent
+  mathematical forms (softmax mixing, additive non-negative kernel
+  bias, sigmoid routing and FiLM modulation), and the detection head
+  applies a nested-sigmoid composition that guarantees probability
+  normalisation and hierarchical rank consistency algebraically.
+  The full model reaches 94.0 percent mAP@50 on KPR-3, 5.5 points
+  above YOLOv11n, and sustains 42 FPS pipelined throughput at
+  INT8 on a Jetson Orin Nano 8 GB under the 15 W power mode.
+keywords:
+  - Korla fragrant pear
+  - on-tree grading
+  - ordinal-anomaly detection
+  - variational information bottleneck
+  - edge inference
+  - picking robot vision
+  - YOLO
+preferred-citation:
+  type: article
+  title: >-
+    Real-time on-tree grading of Korla fragrant pears via a shared
+    ordinal–anomaly descriptor field
+  authors:
+    - given-names: Anonymous
+  year: 2026
+  notes: Manuscript under review.

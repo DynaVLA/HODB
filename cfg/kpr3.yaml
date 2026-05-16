@@ -1,0 +1,64 @@
+# KPR-3 — Korla Pear three-grade dataset for YOLO11-HODB
+#
+# Download (Google Drive):
+#   https://drive.google.com/drive/folders/1POd5FAf2_689JIsejaQ9Uh0xW5fgUKSC?usp=drive_link
+#
+# Expected layout after extraction
+# --------------------------------
+# datasets/KPR-3/
+# ├── images/
+# │   ├── train/        <orchard=Puhui>      2679 images
+# │   ├── val/          <orchard=Heshilike>   574 images
+# │   ├── test/         <orchard=Awati>       573 images
+# │   └── cross_season/ <orchard=Puhui-2025>  612 images   (eval only)
+# └── labels/
+#     ├── train/        2679 .txt files
+#     ├── val/           574 .txt files
+#     ├── test/          573 .txt files
+#     └── cross_season/  612 .txt files
+#
+# Label format
+# ------------
+# Each row in a label file is::
+#
+#     <class_id> <cx> <cy> <w> <h> [<defect_subtype>]
+#
+# - class_id      : 0=Grade-A, 1=Grade-B, 2=Grade-C
+# - cx, cy, w, h  : YOLO-normalised box (in [0, 1])
+# - defect_subtype: (optional) integer ∈ {0, 1, 2, 3}
+#                   0=russet, 1=bruise, 2=deformity, 3=pest-damage.
+#                   Used only for Grade-C boxes (class_id == 2).
+#                   For Grade-A/B boxes, omit this column or set it to -1.
+#                   HODBDataset reads the 6th column when present.
+
+# Root directory (relative paths resolved here)
+path: ./datasets/KPR-3
+
+# Splits — relative to `path`
+train: images/train
+val:   images/val
+test:  images/test
+
+# Optional: zero-shot temporal evaluation set (use with `python tools/val.py
+# --data path/to/kpr3.yaml --split test_cross_season` after editing this
+# file to map `split` -> `images/cross_season` for one run).
+test_cross_season: images/cross_season
+
+# Number of classes (matches `nc:` in the model YAML)
+nc: 3
+
+# Class names (order MUST match the class_id mapping above)
+names:
+  0: A
+  1: B
+  2: C
+
+# Number of Grade-C defect subtypes used by the multi-prototype anomaly
+# branch of Detect-HOD. If your dataset uses fewer or more subtypes, edit
+# this and the `num_defects` arg in the model YAML (currently fixed at 4).
+nc_defect_subtypes: 4
+defect_subtype_names:
+  0: russet
+  1: bruise
+  2: deformity
+  3: pest_damage
