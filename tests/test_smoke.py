@@ -25,9 +25,6 @@ import pytest
 import torch
 
 
-# ---------------------------------------------------------------------------
-# 0. Package-level import
-# ---------------------------------------------------------------------------
 def test_package_imports():
     """The hodb package and every advertised public symbol must import."""
     import hodb
@@ -35,17 +32,18 @@ def test_package_imports():
     assert hodb.__version__ == '1.0.0'
 
     required = [
-        # Core modules
+
         'OrdinalOutlierDescriptor', 'WaveFADC_OP', 'C2PSA_OEA',
         'OGF_MR', 'Detect_HOD', 'assemble_probs',
-        # YOLO wrappers
+
         'C3k2_WaveFADC_OP', 'C2PSA_OEA_Wrapper',
         'OGF_MR_Wrapper', 'Detect_HOD_Wrapper',
         'HODB_MODULES', 'register_hodb_modules',
-        # OOM helpers
+
         'build_label_map', 'structured_kl_loss',
         'fg_focal_loss', 'manifold_loss', 'consistency_loss',
-        # Loss / trainer / postprocess
+
+        'compute_prototype_manifold_loss', 'compute_route_bce',
         'compute_total_loss', 'build_optimizer_with_prototype_lr',
         'training_step', 'inference_postprocess',
     ]
@@ -53,9 +51,6 @@ def test_package_imports():
     assert not missing, f"Missing public symbols: {missing}"
 
 
-# ---------------------------------------------------------------------------
-# 1. OOM (Ordinal–Anomaly Module)
-# ---------------------------------------------------------------------------
 def test_oom_forward_eval_mode():
     """OOM eval mode returns the 3-channel descriptor field deterministically."""
     from hodb import OrdinalOutlierDescriptor
@@ -66,7 +61,7 @@ def test_oom_forward_eval_mode():
         d = oom(x)
     assert d.shape == (2, 3, 32, 32), \
         "OOM must produce desc_dim + 1 = 3 channels"
-    # eval mode is deterministic: two forwards should agree exactly
+
     with torch.no_grad():
         d2 = oom(x)
     assert torch.allclose(d, d2), "OOM eval mode must be deterministic"
@@ -85,9 +80,6 @@ def test_oom_training_mode_returns_dist_params():
         assert p.shape == (2, 1, 32, 32)
 
 
-# ---------------------------------------------------------------------------
-# 2. WaveFADC-OP
-# ---------------------------------------------------------------------------
 def test_wavefadc_op_preserves_spatial_shape():
     from hodb import WaveFADC_OP, OrdinalOutlierDescriptor
     torch.manual_seed(0)
@@ -100,9 +92,6 @@ def test_wavefadc_op_preserves_spatial_shape():
     assert out.shape == feat.shape
 
 
-# ---------------------------------------------------------------------------
-# 3. C2PSA-OEA
-# ---------------------------------------------------------------------------
 def test_c2psa_oea_preserves_spatial_shape():
     from hodb import C2PSA_OEA, OrdinalOutlierDescriptor
     torch.manual_seed(0)
@@ -116,9 +105,6 @@ def test_c2psa_oea_preserves_spatial_shape():
     assert out.shape == feat.shape
 
 
-# ---------------------------------------------------------------------------
-# 4. OGF-MR
-# ---------------------------------------------------------------------------
 def test_ogf_mr_produces_target_channels():
     from hodb import OGF_MR, OrdinalOutlierDescriptor
     torch.manual_seed(0)
@@ -133,9 +119,6 @@ def test_ogf_mr_produces_target_channels():
     assert out.shape == (2, 128, 32, 32)
 
 
-# ---------------------------------------------------------------------------
-# 5. Detect-HOD — the central algebraic property
-# ---------------------------------------------------------------------------
 def test_detect_hod_probability_normalisation():
     """
     Property 1: P_A + P_B + P_C = 1 algebraically.
@@ -154,13 +137,11 @@ def test_detect_hod_probability_normalisation():
     feat_oom = torch.randn(2, 128, 32, 32)
     with torch.no_grad():
         d = oom(feat_oom)
-        boxes, probs = det([P3, P4, P5], d_global=d)
-    assert len(probs) == 3
-    for p in probs:
-        assert p.shape[1] == 3, "P_A, P_B, P_C must be a 3-channel tensor"
-        s = p.sum(dim=1)
-        assert torch.allclose(s, torch.ones_like(s), atol=1e-4), \
-            "P_A + P_B + P_C must equal 1 at every spatial location"
+        pred = det([P3, P4, P5], d_global=d)
+    assert pred.shape[1] == 7
+    s = pred[:, 4:].sum(dim=1)
+    assert torch.allclose(s, torch.ones_like(s), atol=1e-4), \
+        "P_A + P_B + P_C must equal 1 at every spatial location"
 
 
 def test_detect_hod_probability_normalisation_holds_under_random_coupling():
@@ -175,7 +156,7 @@ def test_detect_hod_probability_normalisation_holds_under_random_coupling():
     det = Detect_HOD(nc=3, hidc=64, ch=(64, 128, 256),
                      num_defects=4, reg_max=16).eval()
 
-    # Drive both raw coupling parameters to saturate at +- 0.5
+
     with torch.no_grad():
         det._gamma_a2o_raw.fill_(10.0)
         det._gamma_o2a_raw.fill_(-10.0)
@@ -186,11 +167,10 @@ def test_detect_hod_probability_normalisation_holds_under_random_coupling():
     feat_oom = torch.randn(2, 128, 32, 32) * 5
     with torch.no_grad():
         d = oom(feat_oom)
-        boxes, probs = det([P3, P4, P5], d_global=d)
-    for p in probs:
-        s = p.sum(dim=1)
-        assert torch.allclose(s, torch.ones_like(s), atol=1e-4), \
-            "Probability normalisation must be independent of γ values"
+        pred = det([P3, P4, P5], d_global=d)
+    s = pred[:, 4:].sum(dim=1)
+    assert torch.allclose(s, torch.ones_like(s), atol=1e-4), \
+        "Probability normalisation must be independent of γ values"
 
 
 def test_detect_hod_hierarchical_rank_consistency():
@@ -209,22 +189,45 @@ def test_detect_hod_hierarchical_rank_consistency():
     feat_oom = torch.randn(2, 128, 32, 32)
     with torch.no_grad():
         d = oom(feat_oom)
-        boxes, probs = det([P3, P4, P5], d_global=d)
-    for p in probs:
-        # probs are arranged [P_A, P_B, P_C]
-        P_le_A = p[:, 0]
-        P_le_B = p[:, 0] + p[:, 1]
-        P_le_C = p[:, 0] + p[:, 1] + p[:, 2]
-        # use a tiny tolerance for fp32
-        eps = 1e-5
-        assert (P_le_A - P_le_B <= eps).all(), "P(y<=A) > P(y<=B) at some pixel"
-        assert (P_le_B - P_le_C <= eps).all(), "P(y<=B) > P(y<=C) at some pixel"
-        assert torch.allclose(P_le_C, torch.ones_like(P_le_C), atol=eps)
+        pred = det([P3, P4, P5], d_global=d)
+    p = pred[:, 4:]
+    P_le_A = p[:, 0]
+    P_le_B = p[:, 0] + p[:, 1]
+    P_le_C = p[:, 0] + p[:, 1] + p[:, 2]
+    eps = 1e-5
+    assert (P_le_A - P_le_B <= eps).all(), "P(y<=A) > P(y<=B) at some pixel"
+    assert (P_le_B - P_le_C <= eps).all(), "P(y<=B) > P(y<=C) at some pixel"
+    assert torch.allclose(P_le_C, torch.ones_like(P_le_C), atol=eps)
 
 
-# ---------------------------------------------------------------------------
-# 6. YOLO wrappers
-# ---------------------------------------------------------------------------
+def test_anomaly_branch_uses_logsumexp_affinity():
+    """The scalar affinity must be logsumexp of the subtype logits."""
+    from hodb.modules.detect_hod import MultiPrototypeAnomaly
+
+    torch.manual_seed(0)
+    branch = MultiPrototypeAnomaly(dim=8, num_defects=4).eval()
+    feat = torch.randn(2, 8, 4, 4)
+    with torch.no_grad():
+        affinity, defect_logits = branch(feat)
+    expected = torch.logsumexp(defect_logits, dim=1, keepdim=True)
+    assert torch.allclose(affinity, expected, atol=1e-6)
+
+
+def test_ordinal_branch_sign_matches_paper_equation():
+    """o_base = u_ord^T f + b(f) - theta."""
+    from hodb.modules.detect_hod import OrdinalBranch
+
+    branch = OrdinalBranch(dim=4).eval()
+    with torch.no_grad():
+        branch.u_ord.fill_(1.0)
+        branch.bias_head.weight.zero_()
+        branch.bias_head.bias.zero_()
+        branch.theta.fill_(0.5)
+    feat = torch.ones(1, 4, 2, 2)
+    out = branch(feat)
+    assert torch.allclose(out, torch.full_like(out, 3.5))
+
+
 def test_wrapper_c3k2_wavefadc_op():
     from hodb import C3k2_WaveFADC_OP, OrdinalOutlierDescriptor
     torch.manual_seed(0)
@@ -275,14 +278,12 @@ def test_wrapper_detect_hod():
     feat_oom = torch.randn(2, 128, 32, 32)
     with torch.no_grad():
         d = oom(feat_oom)
-        boxes, probs = w([P3, P4, P5, d])
-    assert len(boxes) == 3
-    assert len(probs) == 3
+        pred = w([P3, P4, P5, d])
+    assert pred.ndim == 3
+    assert pred.shape[1] == 7
+    assert pred.shape[2] == 32 * 32 + 16 * 16 + 8 * 8
 
 
-# ---------------------------------------------------------------------------
-# 7. OOM helpers — label map, KL, focal
-# ---------------------------------------------------------------------------
 def test_build_label_map():
     from hodb import build_label_map
     gt_boxes = [
@@ -295,7 +296,7 @@ def test_build_label_map():
                          img_shape=(256, 256),
                          device='cpu')
     assert lm.shape == (2, 1, 32, 32)
-    # Labels are in {-1, 0, 1, 2}
+
     assert set(lm.unique().tolist()).issubset({-1.0, 0.0, 1.0, 2.0})
 
 
@@ -335,22 +336,21 @@ def test_fg_focal_loss_finite():
     assert fl.item() >= 0.0
 
 
-# ---------------------------------------------------------------------------
-# 8. End-to-end loss aggregator
-# ---------------------------------------------------------------------------
 def test_compute_total_loss_disable_set():
     """compute_total_loss should accept the documented disable switches."""
     from hodb import compute_total_loss
-    # Build a minimal outputs dict that matches the documented schema
+
     dev = torch.device('cpu')
     H, W = 8, 8
 
-    # one scale only
+
     ord_logit = torch.randn(2, 1, H, W, device=dev, requires_grad=True)
     ano_logit = torch.randn(2, 1, H, W, device=dev, requires_grad=True)
     def_logit = torch.randn(2, 4, H, W, device=dev, requires_grad=True)
     u_ord = torch.randn(64, device=dev, requires_grad=True)
     cls_feat = torch.randn(2, 64, H, W, device=dev, requires_grad=True)
+    prototypes = torch.randn(4, 64, device=dev, requires_grad=True)
+    route_logit = torch.randn(2, 1, H, W, device=dev, requires_grad=True)
     d_global = torch.randn(2, 3, H, W, device=dev, requires_grad=True)
     label_map = torch.randint(-1, 3, (2, 1, H, W), device=dev).float()
     def_sub_map = torch.randint(-1, 4, (2, 1, H, W), device=dev).float()
@@ -361,26 +361,24 @@ def test_compute_total_loss_disable_set():
         "defect_logits": [def_logit],
         "u_ord_param": u_ord,
         "cls_feats": [cls_feat],
+        "prototypes": prototypes,
         "probe_losses": [],
-        "route_aux_losses": [],
+        "route_logits": [route_logit],
         "dist_params": None,
     }
     gt = {"label_map": label_map, "defect_sub_map": def_sub_map}
 
-    # Sanity: full loss is finite
+
     loss = compute_total_loss(outputs, d_global, gt, strides=(8, 16, 32))
     assert torch.isfinite(loss), "total loss must be finite"
 
-    # Disable manifold and re-evaluate; loss should still be finite
+
     loss_disabled = compute_total_loss(outputs, d_global, gt,
                                        strides=(8, 16, 32),
                                        disable={"manifold"})
     assert torch.isfinite(loss_disabled)
 
 
-# ---------------------------------------------------------------------------
-# 9. HODB module registry
-# ---------------------------------------------------------------------------
 def test_hodb_module_registry_complete():
     from hodb import HODB_MODULES
     expected = {
@@ -394,5 +392,5 @@ def test_hodb_module_registry_complete():
 
 
 if __name__ == '__main__':
-    # Allow running this file as a script for a quick standalone check
+
     pytest.main([__file__, '-v'])

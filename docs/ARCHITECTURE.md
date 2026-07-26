@@ -83,7 +83,7 @@ This principle generalises beyond pears: any network with a shared prior field s
 | `±φ_0, ±ρ_0`                 | Structured-KL anchor magnitudes in logit space (paper: 2.0, 3.0)     |
 | `σ_p`                        | Latent-space standard deviation of the prior (paper: 0.135)          |
 | `L ∈ {-1, 0, 1, 2}^{H × W}`  | Pixel-level label map: background, A, B, C                           |
-| `γ_{a→o}, γ_{o→a}`           | Detect-HOD bidirectional coupling coefficients ∈ [-0.5, 0.5]         |
+| `γ_{a→o}, γ_{o→a}`           | Detect-HOD cross-branch coupling coefficients ∈ [-0.5, 0.5]         |
 | `P_A, P_B, P_C`              | Final grade probabilities (sum exactly to 1)                         |
 | `η_base, o_base`             | Pre-coupling anomaly / ordinal logits in Detect-HOD                  |
 | `η_final, o_final`           | Post-coupling logits feeding the nested sigmoid                      |
@@ -198,7 +198,7 @@ The route network's final layer is zero-initialised → `σ_s(0) = 0.5` → unif
 
 ## Module 3 — C2PSA-OEA
 
-### Non-negative Mercer-kernel attention bias
+### Mercer-kernel attention bias with non-negative weights
 
 The bias added to scaled dot-product attention is a sum of two **non-negative** Mercer kernels:
 
@@ -213,7 +213,10 @@ with all kernel weights `w_φ, w_ρ, w_r ≥ 0` via softplus.
 
 Design rationale:
 
-- **Non-negativity** guarantees `B_ij ≥ 0` everywhere within the foreground; bias only shifts softmax in the positive direction. This avoids the numerical-range explosion and sign cancellation that an unconstrained quadratic form `-(d_φ_i - d_φ_j)²` would introduce.
+- **Non-negative mixture weights** preserve a non-negative combination of the
+  component kernels. Individual linear-kernel evaluations may be negative when
+  ordinal descriptors have opposite signs; the constraint applies to learned
+  kernel weights rather than every entry of the resulting bias matrix.
 - **RBF replaces explicit distance penalty** — implements "near pulls together, far decouples" natively without a separate negative term.
 - **Per-head kernel parameters** allow different heads to focus on different scales of grade interaction.
 - **Foreground gating** `bias × (d_fg,i · d_fg,j)` zeroes the bias for background pixel pairs.
@@ -296,12 +299,12 @@ The branch outputs subclass logits for the auxiliary defect-CE loss. Aggregation
 ### Ordinal branch
 
 ```
-o_base = θ - u_ord^T f'_cls - b(f'_cls)
+o_base = u_ord^T f'_cls + b(f'_cls) - θ
 ```
 
 with learnable threshold `θ` and a 1 × 1 convolutional bias `b(·)`.
 
-### Bidirectional cross-branch linear coupling
+### Cross-branch linear coupling
 
 To relax the conditional-independence assumption between the two branches:
 
@@ -310,7 +313,9 @@ o_final = o_base + γ_{a→o} · η_base
 η_final = η_base + γ_{o→a} · o_base
 ```
 
-The right-hand sides contain **base terms only**, so this is a one-shot linear mixture rather than a fixed-point solve — no numerical instability from bidirectional iteration. Both coefficients are mapped through `0.5 · tanh(·)` into `[-0.5, 0.5]` and initialised at zero.
+The right-hand sides contain **base terms only**, so this is a one-shot
+linear mixture rather than a fixed-point solve. Both coefficients are mapped
+through `0.5 · tanh(·)` into `[-0.5, 0.5]` and initialised at zero.
 
 ### Identifiability of the coupling coefficients
 
@@ -341,7 +346,10 @@ P_A + P_B + P_C = σ_s(-η_final) · [σ_s(o_final) + (1 - σ_s(o_final))] + (1 
                 = 1.
 ```
 
-This identity holds for **any** values of `γ_{a→o}, γ_{o→a}`: bidirectional coupling never violates probability normalisation. The smoke test in `tests/test_smoke.py` verifies it numerically to ≤ 1e-4 tolerance on random inputs.
+This identity holds for **any** values of `γ_{a→o}, γ_{o→a}`: cross-branch
+coupling does not alter probability normalisation. The smoke test in
+`tests/test_smoke.py` verifies the identity numerically to a tolerance of
+`1e-4` on random inputs.
 
 ### Property 2 — hierarchical rank consistency
 
@@ -378,15 +386,15 @@ with equality `P(y ≤ A) = P(y ≤ B)` exactly when `σ_s(o_final) = 1`, i.e. `
 
 ```
 L = L_box                                    (CIoU + DFL, external)
-  + L_ord                                    (BCE on A/B regions, with copula)
-  + L_ano                                    (BCE on FG with C as positive, with copula)
+  + L_ord                                    (BCE on A/B regions after coupling)
+  + L_ano                                    (BCE on FG with C as positive after coupling)
   + λ_d   · L_defect                         (4-way CE on C-region subtypes)
-  + λ_m   · L_manifold                       (OOM joint supervision)
-              |  variational :  anneal · λ_KL · KL + λ_fg · focal
-              |  deterministic:  φ_MSE + ρ_MSE + λ_fg · focal
+  + λ_m   · L_manifold                       (prototype separation + alignment)
   + λ_c   · L_cons                           (u_ord ↔ d_φ correlation)
   + λ_p   · L_probe                          (probe alignment, SG on target)
   + λ_r   · L_route                          (router auxiliary BCE)
+  + anneal(t) · λ_KL · L_KL                  (structured OOM prior)
+  + λ_fg · L_fg                              (foreground focal supervision)
 ```
 
 The KL annealing schedule `λ_KL(t) = min(1, t / T_w) · λ_KL*` with `T_w = 10` and `λ_KL* = 0.01` prevents posterior collapse without leaving descriptors insufficiently discriminative.

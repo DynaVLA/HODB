@@ -40,7 +40,7 @@ import os
 import sys
 from pathlib import Path
 
-# Make the local hodb package importable when running from a clone
+
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from hodb import register_hodb_modules
@@ -78,6 +78,8 @@ def parse_args():
                    help='Weight decay')
     p.add_argument('--kl-warmup-epochs', type=int, default=10,
                    help='Length of the KL annealing warm-up (paper: 10)')
+    p.add_argument('--prototype-lr-mult', type=float, default=3.0,
+                   help='Learning-rate multiplier for Detect-HOD prototypes')
     p.add_argument('--name', type=str, default='yolo11_hodb',
                    help='Run name (under runs/train/)')
     p.add_argument('--project', type=str, default='runs/train',
@@ -118,7 +120,7 @@ def main():
         cos_lr=True,
         patience=args.patience,
         optimizer='SGD',
-        # Augmentation matches the paper
+
         mosaic=1.0,
         mixup=0.15,
         hsv_h=0.015,
@@ -128,8 +130,9 @@ def main():
         scale=0.5,
         fliplr=0.5,
     )
-    # KL warm-up length is read off ``args`` by the epoch callback
+
     overrides['kl_warmup_epochs'] = args.kl_warmup_epochs
+    overrides['prototype_lr_mult'] = args.prototype_lr_mult
 
     trainer = HODBDetectionTrainer(overrides=overrides)
     trainer.train()

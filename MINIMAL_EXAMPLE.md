@@ -25,10 +25,10 @@ python -m pytest tests/
 Expected output:
 
 ```
-========================= 26 passed in 5.04s =========================
+========================= 29 passed in ... =========================
 ```
 
-The 26 tests cover:
+The 29 tests cover:
 
 - **Package imports** — all 26 public symbols of `hodb` resolve
 - **Module forward passes** — every innovation module forwards on dummy inputs
@@ -60,7 +60,7 @@ Expected output (your numbers will differ — random seed):
 ======================================================================
 YOLO11-HODB minimal example
 ======================================================================
-Model built. 3.57 M parameters, strides = [8.0, 16.0, 32.0]
+Model built. <measured value> M parameters, strides = [8.0, 16.0, 32.0]
 
 Running three training steps...
   step       box       dfl       ord       ano    defect  hodb_aux     total
@@ -86,15 +86,12 @@ If both the pytest suite and the minimal example pass, you have verified:
 - ✓ The YAML parses through `hodb_parse_model`
 - ✓ Model builds with correct strides `[8, 16, 32]`
 - ✓ Training-mode forward returns the 10-key dict expected by `HODBLoss`
-- ✓ Eval-mode forward returns `(boxes, probs)` with normalised probabilities
+- ✓ Eval-mode forward returns Ultralytics-compatible `[B, 4+nc, N]`
+  predictions with normalised probabilities
 - ✓ `HODBLoss` computes all 6 components in the documented order
 - ✓ Backward propagates gradients into every innovation module
 - ✓ KL annealing coefficient is settable
 - ✓ `HODBDataset` rasterises `defect_sub_map` from the optional 6th-column subtype labels
-
-The **only** ingredient left for paper-level results is the KPR-3 dataset —
-download from the link in the [README](README.md#dataset-kpr-3) and run
-`python tools/train.py --data cfg/kpr3.yaml --seed 42`.
 
 ## When this script is not enough
 

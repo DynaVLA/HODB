@@ -1,52 +1,4 @@
-"""
-``HODBLoss`` — joint training loss for YOLO11-HODB.
-
-Combines two families of terms:
-
-A. **Standard YOLO detection losses** (reused from Ultralytics):
-   - CIoU bounding-box loss
-   - Distribution-focal loss (DFL)
-   - Task-aligned assignment of ground-truth boxes to anchor points
-
-   These act on the ``box_pred`` field of the Detect-HOD output and
-   reuse Ultralytics' ``TaskAlignedAssigner`` + ``BboxLoss`` modules.
-
-B. **HODB-specific losses** (defined in ``hodb.loss`` and ``hodb.modules.oom``):
-   - Ordinal BCE on the A/B branch (``L_ord``)
-   - Anomaly BCE on the foreground (``L_ano``)
-   - Defect-subtype CE on the C region (``L_def``)
-   - Structured-KL + foreground-focal supervision on OOM (``L_manifold``)
-   - u_ord ↔ d_phi consistency (``L_cons``)
-   - Probe-head alignment (``L_probe``)
-   - Auxiliary routing supervision (``L_route``)
-
-Returned loss vector
---------------------
-The loss is returned as a 1-D tensor with 6 named components, in this
-fixed order:
-
-    [box, dfl, ord, ano, defect, hodb_aux]
-
-where ``hodb_aux = lam_m*L_manifold + lam_c*L_cons + lam_p*L_probe
-                  + lam_r*L_route``.
-
-These names are exposed as ``HODBLoss.loss_names`` so the
-``HODBDetectionTrainer`` can pass them to Ultralytics' logger.
-
-Interaction with ``DetectionModel.loss``
-----------------------------------------
-``DetectionModel.loss(batch, preds)`` calls ``self.criterion(preds, batch)``
-and expects the criterion to return ``(scalar_total_loss, detached_components)``.
-The total loss is the sum of components multiplied by their gain
-hyperparameters (``hyp.box``, ``hyp.cls``, ``hyp.dfl``); we follow
-the same convention.
-
-The ``batch`` dict is the standard Ultralytics format with an
-optional ``defect_sub_map`` key produced by :class:`HODBDataset`.
-If the key is missing, the defect-CE term gracefully drops to zero
-(useful for warm-up or for using the architecture on datasets that
-do not provide subtype labels).
-"""
+"""Ultralytics-compatible detection and HODB joint loss."""
 from __future__ import annotations
 
 from typing import Any
@@ -85,8 +37,8 @@ def _make_pseudo_cls_scores(ordinal_logit_list, anomaly_logit_list,
         p_A_g = torch.sigmoid(o)
         p_A = p_normal * p_A_g
         p_B = p_normal * (1 - p_A_g)
-        scores_per_scale.append(torch.cat([p_A, p_B, p_C], dim=1))   # [B,3,H,W]
-    return _flatten_per_scale(scores_per_scale)                       # [B,N,3]
+        scores_per_scale.append(torch.cat([p_A, p_B, p_C], dim=1))
+    return _flatten_per_scale(scores_per_scale)
 
 
 class HODBLoss(nn.Module):
@@ -111,12 +63,13 @@ class HODBLoss(nn.Module):
                  lam_cons: float = 0.1,
                  lam_probe: float = 0.1,
                  lam_route: float = 0.05,
+                 lam_kl: float = 0.01,
+                 lam_fg: float = 1.0,
                  pos_weight_c: float = 3.0,
                  tal_topk: int = 10):
         super().__init__()
 
-        # Lazy import of ultralytics helpers (so the hodb package
-        # remains importable without ultralytics installed)
+
         from ultralytics.utils.loss import BboxLoss
         from ultralytics.utils.tal import TaskAlignedAssigner, make_anchors, dist2bbox
         from ultralytics.utils.ops import xywh2xyxy
@@ -128,17 +81,17 @@ class HODBLoss(nn.Module):
         device = next(model.parameters()).device
         head = model.model[-1]
 
-        # Reach the inner Detect_HOD through the wrapper
+
         inner = getattr(head, "detect", head)
 
         self.nc = 3
         self.reg_max = getattr(inner, "reg_max", 16)
         self.no = self.nc + self.reg_max * 4
-        self.stride = head.stride                  # tensor [s_P3, s_P4, s_P5]
+        self.stride = head.stride
         self.device = device
         self.use_dfl = self.reg_max > 1
 
-        # Gain hyperparameters
+
         self.lam_box = lam_box
         self.lam_dfl = lam_dfl
         self.lam_ord = lam_ord
@@ -148,16 +101,17 @@ class HODBLoss(nn.Module):
         self.lam_cons = lam_cons
         self.lam_probe = lam_probe
         self.lam_route = lam_route
+        self.lam_kl = lam_kl
+        self.lam_fg = lam_fg
         self.pos_weight_c = pos_weight_c
 
-        # Inherit hyperparameter gains from model.args if present;
-        # these usually live in ``ultralytics.cfg.default.yaml``.
+
         h = getattr(model, "args", None)
         if h is not None:
             self.lam_box = getattr(h, "box", lam_box)
             self.lam_dfl = getattr(h, "dfl", lam_dfl)
 
-        # TAL assigner — same as v8DetectionLoss
+
         self.assigner = TaskAlignedAssigner(
             topk=tal_topk,
             num_classes=self.nc,
@@ -170,16 +124,14 @@ class HODBLoss(nn.Module):
         self.proj = torch.arange(self.reg_max, dtype=torch.float,
                                  device=device)
 
-        # Cache training state
-        self._kl_anneal = 1.0                       # set externally per epoch
+
+        self._kl_anneal = 1.0
 
     def set_kl_anneal(self, value: float):
         """Update KL annealing coefficient (called once per epoch)."""
         self._kl_anneal = float(min(max(value, 0.0), 1.0))
 
-    # ----------------------------------------------------------------
-    # Helpers
-    # ----------------------------------------------------------------
+
     def _preprocess_targets(self, targets, batch_size, scale_tensor):
         """Pad ground-truth targets to per-image shape [B, N_max, 5]."""
         nl, ne = targets.shape
@@ -207,35 +159,37 @@ class HODBLoss(nn.Module):
                                   .matmul(self.proj.type(pred_dist.dtype)))
         return self.dist2bbox(pred_dist, anchor_points, xywh=False)
 
-    # ----------------------------------------------------------------
-    # HODB-specific term computations
-    # ----------------------------------------------------------------
+
     def _hodb_pixel_losses(self, preds, batch):
         """Compute ordinal/anomaly/defect/manifold/probe/route losses.
 
         All terms operate on pixel-level supervision constructed from
         the box-level labels by :func:`hodb.modules.oom.build_label_map`.
         """
-        from ..modules.oom import build_label_map, manifold_loss
+        from ..modules.oom import (
+            build_label_map,
+            fg_focal_loss,
+            structured_kl_loss,
+        )
         from ..loss import (
             compute_ordinal_bce, compute_anomaly_bce, compute_defect_ce,
+            compute_prototype_manifold_loss, compute_route_bce,
             compute_u_phi_consistency,
         )
 
         zero = torch.tensor(0.0, device=self.device)
 
-        # Build pixel label map at the finest feature scale (P3)
+
         img_h, img_w = batch["img"].shape[-2:]
         feat_h, feat_w = preds["ordinal_logit"][0].shape[-2:]
 
-        # `batch` here is the standard Ultralytics format. We need to
-        # split it back into per-image lists of GT boxes and labels.
-        bboxes = batch["bboxes"]                       # [N_total, 4] xywh
-        cls = batch["cls"].long().view(-1)             # [N_total]
-        batch_idx = batch["batch_idx"].long().view(-1) # [N_total]
+
+        bboxes = batch["bboxes"]
+        cls = batch["cls"].long().view(-1)
+        batch_idx = batch["batch_idx"].long().view(-1)
         B = batch["img"].shape[0]
 
-        # Convert from normalised xywh (in [0,1]) to absolute xyxy
+
         bboxes_abs = bboxes.clone()
         bboxes_abs[:, 0] *= img_w
         bboxes_abs[:, 1] *= img_h
@@ -252,7 +206,7 @@ class HODBLoss(nn.Module):
             img_shape=(img_h, img_w),
             device=self.device)
 
-        # Per-pixel ordinal / anomaly / defect losses
+
         L_ord = compute_ordinal_bce(preds["ordinal_logit"], label_map)
         L_ano = compute_anomaly_bce(preds["anomaly_logit"], label_map,
                                     pos_weight_c=self.pos_weight_c)
@@ -264,17 +218,29 @@ class HODBLoss(nn.Module):
         else:
             L_def = zero
 
-        # OOM manifold (structured KL + foreground focal)
+
         d_global = preds.get("d_global", None)
         dist_params = preds.get("dist_params", None)
-        if d_global is not None:
-            L_manifold = manifold_loss(
-                d_global, label_map, dist_params=dist_params,
-                kl_anneal=self._kl_anneal)
+        if defect_sub_map is not None:
+            L_manifold = compute_prototype_manifold_loss(
+                preds.get("cls_feats", []),
+                preds.get("prototypes"),
+                defect_sub_map.to(self.device),
+            )
         else:
             L_manifold = zero
+        L_kl = (
+            structured_kl_loss(*dist_params, label_map=label_map)
+            if dist_params is not None
+            else zero
+        )
+        L_fg = (
+            fg_focal_loss(d_global[:, 2:3], label_map)
+            if d_global is not None
+            else zero
+        )
 
-        # u_ord <-> d_phi consistency
+
         u_ord = preds.get("u_ord_param", None)
         cls_feats = preds.get("cls_feats", None)
         if (u_ord is not None and cls_feats is not None
@@ -283,24 +249,20 @@ class HODBLoss(nn.Module):
         else:
             L_cons = zero
 
-        # Probe / route losses (collected by OGF_MR layers, if any
-        # were attached to the preds dict by the model wrapper)
+
         probe_losses = preds.get("probe_losses", [])
         L_probe = (sum(probe_losses) / len(probe_losses)
                    if probe_losses else zero)
-        route_losses = preds.get("route_aux_losses", [])
-        L_route = (sum(route_losses) / len(route_losses)
-                   if route_losses else zero)
+        L_route = compute_route_bce(preds.get("route_logits", []), label_map)
 
         return {
             "L_ord": L_ord, "L_ano": L_ano, "L_def": L_def,
             "L_manifold": L_manifold, "L_cons": L_cons,
             "L_probe": L_probe, "L_route": L_route,
+            "L_kl": L_kl, "L_fg": L_fg,
         }
 
-    # ----------------------------------------------------------------
-    # Main entry
-    # ----------------------------------------------------------------
+
     def __call__(self, preds, batch):
         """Compute the full joint loss.
 
@@ -323,24 +285,22 @@ class HODBLoss(nn.Module):
             Detached 1-D tensor of length 6 in the order
             :attr:`loss_names`.
         """
-        # Normalise input — the model may return (training_dict, eval_pair)
-        # in some inference paths. Take the dict.
+
+
         if isinstance(preds, tuple):
             preds = preds[1] if isinstance(preds[1], dict) else preds[0]
 
-        # ----- A. Standard detection (box + dfl) -----
-        loss_det = torch.zeros(3, device=self.device)  # box, cls_placeholder, dfl
 
-        # Concatenate per-scale box_pred into [B, N_anchors, 4*reg_max]
+        loss_det = torch.zeros(3, device=self.device)
+
+
         feats = preds["box_pred"]
-        pred_distri = _flatten_per_scale(feats)        # [B, N, 4*reg_max]
+        pred_distri = _flatten_per_scale(feats)
 
-        # Pseudo cls scores via nested sigmoid composition
+
         pred_scores = _make_pseudo_cls_scores(
             preds["ordinal_logit"], preds["anomaly_logit"], nc=self.nc)
-        # NB: pseudo scores are in [0,1] — assigner expects logits but
-        # accepts probabilities; we pass them through the same path
-        # as v8DetectionLoss.
+
 
         anchor_points, stride_tensor = self.make_anchors(
             feats, self.stride, 0.5)
@@ -351,7 +311,7 @@ class HODBLoss(nn.Module):
                               device=self.device, dtype=dtype)
                  * self.stride[0])
 
-        # Targets
+
         targets = torch.cat([
             batch["batch_idx"].view(-1, 1),
             batch["cls"].view(-1, 1),
@@ -385,7 +345,7 @@ class HODBLoss(nn.Module):
         loss_det[0] *= self.lam_box
         loss_det[2] *= self.lam_dfl
 
-        # ----- B. HODB-specific pixel-level terms -----
+
         hodb = self._hodb_pixel_losses(preds, batch)
 
         L_ord = hodb["L_ord"] * self.lam_ord
@@ -397,12 +357,14 @@ class HODBLoss(nn.Module):
             + self.lam_cons * hodb["L_cons"]
             + self.lam_probe * hodb["L_probe"]
             + self.lam_route * hodb["L_route"]
+            + self._kl_anneal * self.lam_kl * hodb["L_kl"]
+            + self.lam_fg * hodb["L_fg"]
         )
 
-        # ----- C. Compose total + return -----
+
         loss_vec = torch.stack([
-            loss_det[0],      # box
-            loss_det[2],      # dfl
+            loss_det[0],
+            loss_det[2],
             L_ord,
             L_ano,
             L_def,

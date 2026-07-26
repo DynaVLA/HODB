@@ -1,151 +1,142 @@
-"""
-``HODBDataset`` — extends ``YOLODataset`` with per-pixel
-``defect_sub_map`` rasterisation for the Grade-C subtype CE loss.
-
-Annotation format
------------------
-KPR-3 stores defect subtypes alongside the standard YOLO labels.
-For each annotation file ``image.txt``, the standard YOLO format::
-
-    <cls> <cx> <cy> <w> <h>
-
-is extended with an optional 6th column carrying the defect subtype
-index ∈ {0, 1, 2, 3} (russet / bruise / deformity / pest damage)::
-
-    <cls> <cx> <cy> <w> <h> <subtype>
-
-For Grade-A and Grade-B boxes the subtype column should be ``-1``
-(or simply omitted).
-
-``HODBDataset.update_labels_info`` parses the 6th column when
-present and stores it on the label entry. ``collate_fn`` then
-rasterises the per-image subtype rectangles into a per-batch tensor
-of shape ``[B, 1, H/stride, W/stride]`` at the P3 stride (=8 by
-default).
-
-If no defect-subtype column is present, ``defect_sub_map`` is filled
-with ``-1`` everywhere and the defect-CE loss drops to zero via
-``ignore_index=-1``.
-"""
+"""KPR-3 dataset integration with augmentation-safe defect subtypes."""
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Any
 
 import numpy as np
 import torch
 
+try:
+    from ultralytics.data.dataset import YOLODataset as _YOLODataset
+    _ULTRALYTICS_ERROR = None
+except ImportError as exc:
+    _YOLODataset = object
+    _ULTRALYTICS_ERROR = exc
 
-def _get_hodb_dataset_class():
-    """Lazy class builder — see HODBDetectionModel for the same pattern."""
-    from ultralytics.data.dataset import YOLODataset
 
-    class HODBDataset(YOLODataset):
-        """YOLODataset that additionally returns ``defect_sub_map``."""
+def _label_path_from_image(image_path: str | Path) -> Path:
+    """Map an Ultralytics ``images`` path to its sibling ``labels`` path."""
+    path = Path(image_path)
+    parts = list(path.parts)
+    for index in range(len(parts) - 1, -1, -1):
+        if parts[index] == "images":
+            parts[index] = "labels"
+            return Path(*parts).with_suffix(".txt")
+    return path.with_suffix(".txt")
 
-        # Stride used to rasterise the defect mask. The smallest
-        # detection scale in YOLO11-HODB is P3/8, so we use stride 8.
-        DEFECT_MAP_STRIDE = 8
 
-        def get_image_and_label(self, index: int) -> dict[str, Any]:
-            """Read a single labelled image and attach per-instance
-            subtype indices when the label file has 6+ columns.
+class HODBDataset(_YOLODataset):
+    """YOLO dataset that produces a dense Grade-C subtype map.
 
-            Falls back to ``-1`` for any instance whose row lacks a
-            subtype value, which the CE loss will then ignore.
-            """
-            label = super().get_image_and_label(index)
-            # Parse the original .txt file to grab any 6th column
-            label_file = label.get("im_file", None)
-            subtypes = None
-            if label_file is not None:
-                from pathlib import Path
-                txt_path = Path(label_file).with_suffix(".txt")
-                # Look first in the labels/ dir (Ultralytics convention)
-                if not txt_path.exists():
-                    txt_path = Path(str(label_file).replace(
-                        "/images/", "/labels/")).with_suffix(".txt")
-                if txt_path.exists():
-                    subtypes = []
-                    for line in txt_path.read_text().splitlines():
-                        parts = line.strip().split()
-                        if len(parts) >= 6:
-                            try:
-                                subtypes.append(int(parts[5]))
-                            except ValueError:
-                                subtypes.append(-1)
-                        else:
-                            subtypes.append(-1)
-                    subtypes = np.asarray(subtypes, dtype=np.int64)
-            if subtypes is not None and len(subtypes) == len(label.get("cls", [])):
-                label["defect_subtype"] = subtypes
-            else:
-                # Length mismatch (e.g. after Mosaic / MixUp drops some
-                # instances) — fall back to ignore-index padding.
-                n = len(label.get("cls", []))
-                label["defect_subtype"] = np.full((n,), -1, dtype=np.int64)
-            return label
+    Label rows may append ``<subtype>`` after the standard five YOLO
+    fields. Valid subtype IDs are 0--3. The loader temporarily maps those
+    Grade-C boxes to class IDs 3--6 so standard Ultralytics geometry
+    transforms keep subtype identity attached to the correct box. Collation
+    restores top-level class 2 and rasterises the subtype map.
+    """
 
-        @staticmethod
-        def collate_fn(batch: list[dict]) -> dict:
-            """Collate batch and rasterise defect_sub_map at the
-            P3 feature scale.
-            """
-            from ultralytics.data.dataset import YOLODataset as _Y
-            collated = _Y.collate_fn(batch)
+    DEFECT_MAP_STRIDE = 8
 
-            # Build the per-pixel defect_sub_map
-            B, _, H, W = collated["img"].shape
-            stride = HODBDataset.DEFECT_MAP_STRIDE
-            Hf, Wf = H // stride, W // stride
+    def __init__(self, *args, **kwargs):
+        if _ULTRALYTICS_ERROR is not None:
+            raise ImportError(
+                "HODBDataset requires the 'ultralytics' package"
+            ) from _ULTRALYTICS_ERROR
+        super().__init__(*args, **kwargs)
 
-            sub_map = torch.full((B, 1, Hf, Wf), -1,
-                                 dtype=torch.long)
-            # Sort GTs by area DESC, so smaller boxes overwrite larger
-            # (matches the convention in OOM.build_label_map).
-            #
-            # bboxes are in normalised xywh (post-mosaic)
-            for b in range(B):
-                sample_mask = collated["batch_idx"] == b
-                if sample_mask.sum() == 0:
-                    continue
-                boxes = collated["bboxes"][sample_mask]              # [N, 4] xywh-norm
-                # The original per-sample subtype arrays were stored on each
-                # batch dict entry. Re-collate them here, keyed by index.
-                subs = batch[b].get("defect_subtype",
-                                     np.full((len(boxes),), -1, dtype=np.int64))
-                subs = subs[: len(boxes)] if len(subs) > len(boxes) else subs
-                if len(subs) < len(boxes):
-                    # Pad with -1 if shorter (Mosaic can grow the set)
-                    pad = np.full((len(boxes) - len(subs),), -1,
-                                  dtype=np.int64)
-                    subs = np.concatenate([subs, pad])
-
-                # Compute areas in pixel units for sort
-                w_px = boxes[:, 2] * W
-                h_px = boxes[:, 3] * H
-                areas = w_px * h_px
-                order = torch.argsort(areas, descending=True).tolist()
-
-                for k in order:
-                    sub = int(subs[k])
-                    if sub < 0:
+    def get_image_and_label(self, index: int) -> dict[str, Any]:
+        label = super().get_image_and_label(index)
+        image_path = label.get("im_file")
+        subtypes = None
+        if image_path is not None:
+            label_path = _label_path_from_image(image_path)
+            if label_path.exists():
+                parsed = []
+                for line in label_path.read_text(encoding="utf-8").splitlines():
+                    fields = line.split()
+                    if len(fields) < 6:
+                        parsed.append(-1)
                         continue
-                    cx, cy, bw, bh = boxes[k].tolist()
-                    x1 = max(0, int(round((cx - bw / 2) * Wf)))
-                    y1 = max(0, int(round((cy - bh / 2) * Hf)))
-                    x2 = min(Wf, int(round((cx + bw / 2) * Wf)))
-                    y2 = min(Hf, int(round((cy + bh / 2) * Hf)))
-                    if x2 > x1 and y2 > y1:
-                        sub_map[b, 0, y1:y2, x1:x2] = sub
+                    try:
+                        parsed.append(int(fields[5]))
+                    except ValueError:
+                        parsed.append(-1)
+                subtypes = np.asarray(parsed, dtype=np.int64)
 
-            collated["defect_sub_map"] = sub_map
-            return collated
+        classes = np.asarray(label.get("cls", []), dtype=np.float32).reshape(
+            -1, 1
+        )
+        if subtypes is None or len(subtypes) != len(classes):
+            subtypes = np.full((len(classes),), -1, dtype=np.int64)
 
-    return HODBDataset
+        valid_c = (
+            (classes[:, 0].astype(np.int64) == 2)
+            & (subtypes >= 0)
+            & (subtypes < 4)
+        )
+        classes[valid_c, 0] = 3 + subtypes[valid_c]
+        label["cls"] = classes
+        return label
+
+    @staticmethod
+    def collate_fn(batch: list[dict]) -> dict:
+        collated = _YOLODataset.collate_fn(batch)
+        batch_size, _, image_h, image_w = collated["img"].shape
+        stride = HODBDataset.DEFECT_MAP_STRIDE
+        feature_h, feature_w = image_h // stride, image_w // stride
+        subtype_map = torch.full(
+            (batch_size, 1, feature_h, feature_w),
+            -1,
+            dtype=torch.long,
+        )
+
+        encoded_cls = collated["cls"].long().view(-1)
+        encoded_subtypes = torch.where(
+            (encoded_cls >= 3) & (encoded_cls <= 6),
+            encoded_cls - 3,
+            torch.full_like(encoded_cls, -1),
+        )
+        collated["cls"] = torch.where(
+            (encoded_cls >= 3) & (encoded_cls <= 6),
+            torch.full_like(encoded_cls, 2),
+            encoded_cls,
+        ).to(dtype=collated["cls"].dtype).view_as(collated["cls"])
+
+        for batch_index in range(batch_size):
+            sample_mask = collated["batch_idx"].view(-1).long() == batch_index
+            if not sample_mask.any():
+                continue
+            boxes = collated["bboxes"][sample_mask]
+            subtypes = encoded_subtypes[sample_mask]
+            areas = boxes[:, 2] * image_w * boxes[:, 3] * image_h
+
+
+            for box_index in torch.argsort(areas, descending=True).tolist():
+                subtype = int(subtypes[box_index].item())
+                if subtype < 0:
+                    continue
+                cx, cy, width, height = boxes[box_index].tolist()
+                x1 = max(0, int(round((cx - width / 2) * feature_w)))
+                y1 = max(0, int(round((cy - height / 2) * feature_h)))
+                x2 = min(feature_w, int(round((cx + width / 2) * feature_w)))
+                y2 = min(feature_h, int(round((cy + height / 2) * feature_h)))
+                if x2 > x1 and y2 > y1:
+                    subtype_map[
+                        batch_index, 0, y1:y2, x1:x2
+                    ] = subtype
+
+        collated["defect_sub_map"] = subtype_map
+        return collated
 
 
 def get_hodb_dataset_class():
-    return _get_hodb_dataset_class()
+    """Return the serializable HODB dataset class."""
+    if _ULTRALYTICS_ERROR is not None:
+        raise ImportError(
+            "HODBDataset requires the 'ultralytics' package"
+        ) from _ULTRALYTICS_ERROR
+    return HODBDataset
 
 
-__all__ = ["get_hodb_dataset_class"]
+__all__ = ["HODBDataset", "get_hodb_dataset_class"]

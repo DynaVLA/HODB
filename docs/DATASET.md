@@ -26,8 +26,12 @@ After download, extract into the repository's `datasets/` directory and confirm 
 | **Train** | Puhui         | 2 679  | 8 730     | 3 180   | 3 419   | 2 131   | Model training                |
 | **Val**   | Heshilike     | 574    | 1 872     | 681     | 732     | 459     | Hyperparameter selection      |
 | **Test**  | Awati         | 573    | 1 856     | 671     | 720     | 465     | Final in-domain evaluation    |
-| Cross-season | Puhui (2025)| 612    | 2 038     | —       | —       | —       | Zero-shot temporal evaluation |
 | **Total** | —             | 3 826  | 12 458    | 4 532   | 4 871   | 3 055   | —                             |
+
+The same-orchard temporal evaluation uses an additional 2025 Puhui set of
+612 images and 2,038 instances. It is not part of the 3,826-image KPR-3 total.
+When that set is present, evaluate it with
+`tools/val.py --split test_cross_season`.
 
 ### Key properties
 
@@ -40,7 +44,9 @@ After download, extract into the repository's `datasets/` directory and confirm 
 
 ### Grading taxonomy
 
-Following the Chinese national standards **GH/T 1012—2002** and **GB/T 19859—2005**:
+The annotation protocol was developed with reference to **DB65/T 4295—2020**
+and **GB/T 19859—2005**. A, B and C are study-specific operational labels,
+not verbatim grade symbols from either standard.
 
 | Grade | Definition                                                       |
 | :---: | :--------------------------------------------------------------- |
@@ -71,7 +77,9 @@ datasets/kpr3/
 └── kpr3.yaml                   # Ultralytics dataset descriptor (below)
 ```
 
-Image filenames in our release embed the orchard code, capture date and a 4-digit sequence; you may keep any naming convention you prefer as long as the label file shares the same basename.
+KPR-3 image filenames embed the orchard code, capture date and a four-digit
+sequence. Other naming conventions are valid when image and label basenames
+match.
 
 ## Label format
 
@@ -98,7 +106,7 @@ Example (one Grade-A and one Grade-C instance):
 
 ### Grade-C subtype labels (optional, used only by the multi-prototype branch)
 
-For each Grade-C instance, a subtype label is optionally provided as a sixth column or as a parallel `.subtype.txt` file:
+For each Grade-C instance, a subtype label may be provided as a sixth column:
 
 | Subtype ID | Defect type   |
 | :--------: | :-----------: |
@@ -135,7 +143,9 @@ Save this anywhere convenient (it does **not** need to live inside the `datasets
 
 ## Annotation protocol
 
-Annotations were carried out independently by three trained annotators under the two national standards above. Each instance received:
+Annotations were carried out independently by three trained annotators using
+the operational protocol derived from the two standards above. Each instance
+received:
 
 1. A bounding box (axis-aligned, tight to the fruit silhouette).
 2. A grade label A / B / C.
@@ -166,7 +176,9 @@ Beyond KPR-3, the paper evaluates on three public datasets to assess engineering
 | Tomato Ripeness  | Tomato    | Fully / Half / Green    | Fully → A, Half → B, Green → C (see paper Appendix A.4) |
 | CitDet           | Citrus    | binary fruit-vs-bg      | Re-annotated by two authors into A / B / C, Cohen κ = 0.78 |
 
-The grade semantics do not strictly align with the GH/T 1012—2002 / GB/T 19859—2005 system used in KPR-3, so cross-dataset results should be read as **engineering adaptability** rather than direct transfer of grade-semantic priors.
+The public datasets have different three-level visual semantics from KPR-3.
+Their results should therefore be read as **engineering adaptability** rather
+than direct transfer of the KPR-3 grade definitions.
 
 ## Adapting to your own data
 
@@ -180,7 +192,10 @@ If your dataset has the same A / B / C three-grade structure with Grade-C as a d
 
 If your dataset has fewer or more than four Grade-C subtypes, change `num_defects` in `Detect_HOD` (or the wrapper) accordingly; the multi-prototype branch generalises smoothly between `K = 1` (single prototype, degenerates to nearest-distance) and arbitrary `K`.
 
-If your grading scheme has more than three top-level grades, the present nested-sigmoid head is **not** directly applicable — its algebraic guarantees rely on the specific two-stage decision chain (anomaly first, ordinal second) over exactly three classes. Adapting to more grades requires extending the nested decomposition (e.g. a tree of binary sigmoids), which is beyond the scope of this release.
+If a grading scheme has more than three top-level grades, the present
+nested-sigmoid head is not directly applicable. Its guarantees rely on a
+two-stage decision chain over three classes; additional grades require an
+extended nested decomposition.
 
 ---
 

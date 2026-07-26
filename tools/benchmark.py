@@ -1,13 +1,8 @@
-"""
-Jetson Orin Nano end-to-end latency benchmark.
+"""Jetson Orin Nano pure-inference latency benchmark.
 
-Measures three latencies separately, as defined in Section 4.6 of the paper:
-
-1. Pure inference latency      : GPU forward time only.
-2. End-to-end single-frame     : capture + pre-processing + inference
-                                 + post-processing + I/O, run serially.
-3. End-to-end pipelined        : steady-state throughput when the five
-                                 stages are parallelised across CPU/GPU.
+This utility times the model/engine forward path only. Serial end-to-end
+latency and pipelined throughput require the complete camera and I/O pipeline
+described in ``docs/DEPLOYMENT.md`` and are intentionally not estimated here.
 
 The script supports two engine paths:
 
@@ -23,11 +18,11 @@ Example
     # On the Orin Nano under 15 W mode
     sudo nvpmodel -m 0          # 15 W
     sudo jetson_clocks
-    python tools/benchmark.py --model best.pt --imgsz 640 --warmup 50 --iters 500
+    python tools/benchmark.py --model best.pt --imgsz 640 --warmup 100 --iters 500
 
     # TensorRT INT8
     python tools/benchmark.py --engine yolo11-HODB.int8.engine \\
-        --imgsz 640 --warmup 50 --iters 500
+        --imgsz 640 --warmup 100 --iters 500
 """
 import argparse
 import sys
@@ -52,14 +47,11 @@ def parse_args():
 
     p.add_argument('--imgsz', type=int, default=640,
                    help='Input image size')
-    p.add_argument('--warmup', type=int, default=50,
+    p.add_argument('--warmup', type=int, default=100,
                    help='Warm-up iterations (excluded from timing)')
     p.add_argument('--iters', type=int, default=500,
                    help='Timing iterations')
     p.add_argument('--device', type=str, default='0')
-    p.add_argument('--report-power', action='store_true',
-                   help='Read instantaneous power via tegrastats '
-                        '(Orin Nano only)')
     return p.parse_args()
 
 
@@ -69,30 +61,35 @@ def benchmark_pytorch(model_path, imgsz, warmup, iters, device):
     register_hodb_modules()
     from ultralytics import YOLO
 
-    model = YOLO(model_path)
-    # Build a dummy input on-device
+    wrapper = YOLO(model_path)
+
     if device == 'cpu':
         dev = torch.device('cpu')
     else:
         dev = torch.device(f'cuda:{device}')
+    model = wrapper.model.to(dev).eval()
     dummy = torch.randn(1, 3, imgsz, imgsz, device=dev)
 
     print(f'Warming up for {warmup} iterations...')
-    for _ in range(warmup):
-        model.predict(dummy, verbose=False, device=device)
+    with torch.inference_mode():
+        for _ in range(warmup):
+            model(dummy)
     if dev.type == 'cuda':
         torch.cuda.synchronize()
 
     print(f'Timing {iters} iterations...')
     timings = []
-    for _ in range(iters):
-        t0 = time.perf_counter()
-        model.predict(dummy, verbose=False, device=device)
-        if dev.type == 'cuda':
-            torch.cuda.synchronize()
-        timings.append(time.perf_counter() - t0)
+    with torch.inference_mode():
+        for _ in range(iters):
+            if dev.type == 'cuda':
+                torch.cuda.synchronize()
+            t0 = time.perf_counter()
+            model(dummy)
+            if dev.type == 'cuda':
+                torch.cuda.synchronize()
+            timings.append(time.perf_counter() - t0)
 
-    return np.asarray(timings) * 1000.0  # ms
+    return np.asarray(timings) * 1000.0
 
 
 def benchmark_trt(engine_path, imgsz, warmup, iters):
@@ -116,7 +113,7 @@ def benchmark_trt(engine_path, imgsz, warmup, iters):
         engine = rt.deserialize_cuda_engine(f.read())
     context = engine.create_execution_context()
 
-    # Build CUDA buffers for the (single) input and outputs
+
     bindings = []
     host_buffers = []
     cuda_buffers = []
@@ -130,7 +127,7 @@ def benchmark_trt(engine_path, imgsz, warmup, iters):
         host_buffers.append(host)
         cuda_buffers.append(dev)
 
-    # Use a random input
+
     inp_host = np.random.randn(1, 3, imgsz, imgsz).astype(host_buffers[0].dtype)
     cuda.memcpy_htod(cuda_buffers[0], inp_host)
 
@@ -149,7 +146,7 @@ def benchmark_trt(engine_path, imgsz, warmup, iters):
         stream.synchronize()
         timings.append(time.perf_counter() - t0)
 
-    return np.asarray(timings) * 1000.0  # ms
+    return np.asarray(timings) * 1000.0
 
 
 def summarise(timings_ms):

@@ -31,11 +31,6 @@ pytestmark = pytest.mark.skipif(
     reason="Ultralytics is required for the integration tests")
 
 
-# ---------------------------------------------------------------------------
-# Fixtures
-# ---------------------------------------------------------------------------
-# Repo root, computed once. The YAML lives at <repo>/cfg/yolo11-HODB.yaml,
-# so tests can be invoked from any working directory.
 REPO_ROOT = Path(__file__).resolve().parent.parent
 YAML_PATH = str(REPO_ROOT / "cfg" / "yolo11-HODB.yaml")
 
@@ -55,6 +50,10 @@ def hodb_model():
 def fake_batch():
     """Construct a minimal Ultralytics-format batch with 3 instances."""
     B, H, W = 2, 640, 640
+    subtype_map = torch.full(
+        (B, 1, H // 8, W // 8), -1, dtype=torch.long
+    )
+    subtype_map[0, 0, 44:68, 36:60] = 0
     return {
         "img": torch.randn(B, 3, H, W),
         "batch_idx": torch.tensor([0., 0., 1.]),
@@ -64,14 +63,11 @@ def fake_batch():
             [0.6, 0.7, 0.3, 0.3],
             [0.5, 0.5, 0.4, 0.4],
         ]),
-        # Match P3 stride = 8 -> 80x80
-        "defect_sub_map": torch.zeros(B, 1, H // 8, W // 8, dtype=torch.long),
+
+        "defect_sub_map": subtype_map,
     }
 
 
-# ---------------------------------------------------------------------------
-# Tests
-# ---------------------------------------------------------------------------
 def test_parse_model_resolves_yaml():
     """The bundled YAML must parse via ``hodb_parse_model``."""
     import yaml
@@ -82,9 +78,9 @@ def test_parse_model_resolves_yaml():
         cfg = yaml.safe_load(f)
     cfg["scale"] = "n"
     model, save = hodb_parse_model(cfg, ch=3, verbose=False)
-    # 26 layers in the YAML (13 backbone + 13 head)
+
     assert len(model) == 26
-    # OOM, 2x WaveFADC, C2PSA, 2x OGF, Detect-HOD must all be present
+
     layer_types = {m.__class__.__name__ for m in model}
     for expected in {"OrdinalOutlierDescriptor", "C3k2_WaveFADC_OP",
                      "C2PSA_OEA_Wrapper", "OGF_MR_Wrapper",
@@ -99,21 +95,17 @@ def test_model_builds_with_correct_strides(hodb_model):
         f"expected strides [8, 16, 32], got {strides}")
 
 
-def test_eval_forward_produces_normalised_probs(hodb_model):
-    """In eval mode the head returns (boxes, probs) where the
-    probabilities at every spatial location sum to exactly 1.
-    """
+def test_eval_forward_produces_ultralytics_predictions(hodb_model):
+    """Eval output is [B, 4+nc, N] with normalised class probabilities."""
     hodb_model.eval()
     img = torch.randn(1, 3, 640, 640)
     with torch.no_grad():
         out = hodb_model(img)
-    assert isinstance(out, tuple) and len(out) == 2
-    boxes, probs = out
-    assert len(probs) == 3
-    for p in probs:
-        s = p.sum(dim=1)
-        assert torch.allclose(s, torch.ones_like(s), atol=1e-4), (
-            "Property 1 (P_A+P_B+P_C=1) violated on YAML-built model")
+    assert isinstance(out, torch.Tensor)
+    assert out.ndim == 3 and out.shape[1] == 7
+    s = out[:, 4:].sum(dim=1)
+    assert torch.allclose(s, torch.ones_like(s), atol=1e-4), (
+        "Property 1 (P_A+P_B+P_C=1) violated on YAML-built model")
 
 
 def test_train_forward_returns_full_dict(hodb_model):
@@ -125,8 +117,8 @@ def test_train_forward_returns_full_dict(hodb_model):
     out = hodb_model(img)
     assert isinstance(out, dict)
     for key in {"box_pred", "ordinal_logit", "anomaly_logit",
-                "defect_logits", "u_ord_param", "cls_feats",
-                "d_global", "dist_params"}:
+                "defect_logits", "prototypes", "u_ord_param", "cls_feats",
+                "d_global", "dist_params", "route_logits"}:
         assert key in out, f"missing head-output key {key}"
 
 
@@ -139,13 +131,13 @@ def test_full_training_step(hodb_model, fake_batch):
     total, components = hodb_model.loss(fake_batch, out)
     assert torch.isfinite(total).item(), "loss is not finite"
 
-    # All six components must be present and finite
+
     from hodb.integration.loss_yolo import HODBLoss
     assert len(components) == len(HODBLoss.loss_names)
     assert torch.all(torch.isfinite(components))
 
     total.backward()
-    # At least 90% of trainable parameters must receive a non-zero gradient
+
     n_grad = sum(1 for p in hodb_model.parameters()
                  if p.grad is not None and p.grad.abs().sum() > 0)
     n_total = sum(1 for p in hodb_model.parameters() if p.requires_grad)
@@ -176,13 +168,31 @@ def test_hodb_aux_is_nonzero(hodb_model, fake_batch):
 def test_kl_anneal_is_settable(hodb_model, fake_batch):
     """The KL coefficient is updated externally per-epoch."""
     hodb_model.train()
-    # First forward to instantiate the criterion
+
     _ = hodb_model.loss(fake_batch, hodb_model(fake_batch["img"]))
     crit = hodb_model.criterion
     assert hasattr(crit, "set_kl_anneal")
     crit.set_kl_anneal(0.5)
     assert crit._kl_anneal == 0.5
-    crit.set_kl_anneal(2.0)               # over-range
+    crit.set_kl_anneal(2.0)
     assert crit._kl_anneal == 1.0
-    crit.set_kl_anneal(-1.0)              # under-range
+    crit.set_kl_anneal(-1.0)
     assert crit._kl_anneal == 0.0
+
+
+def test_prototype_optimizer_group_uses_three_x_lr(hodb_model):
+    """The integration trainer must apply the paper's prototype LR ratio."""
+    from hodb.integration import get_hodb_trainer_class
+
+    trainer_cls = get_hodb_trainer_class()
+    trainer = object.__new__(trainer_cls)
+    trainer.prototype_lr_mult = 3.0
+    optimizer = trainer.build_optimizer(
+        hodb_model, name="SGD", lr=0.01, momentum=0.937, decay=5e-4
+    )
+    proto_groups = [
+        group for group in optimizer.param_groups
+        if group.get("group_name") == "prototypes"
+    ]
+    assert len(proto_groups) == 1
+    assert proto_groups[0]["lr"] == pytest.approx(0.03)

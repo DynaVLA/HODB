@@ -1,6 +1,7 @@
 # Installation guide
 
-This document covers detailed installation instructions for YOLO11-HODB on workstation (training) and embedded (deployment) targets.
+This document covers detailed installation instructions for HODB on
+workstation training and embedded deployment targets.
 
 ## Table of contents
 
@@ -30,8 +31,8 @@ The paper's training was conducted on a single NVIDIA RTX 4090 (24 GB) with Pyth
 
 ```bash
 # 1. Clone the repository
-git clone https://github.com/YOUR_GITHUB_USER/YOLO11-HODB.git
-cd YOLO11-HODB
+git clone https://github.com/DynaVLA/HODB.git
+cd HODB
 
 # 2. (Recommended) create an isolated environment
 python -m venv .venv
@@ -75,7 +76,8 @@ A pytest-based smoke test exercises every module on dummy inputs and checks the 
 python -m pytest tests/                         # runs the smoke test (CPU is fine)
 ```
 
-Expected output: `8 passed`.
+The current suite defines 29 tests. Integration tests that require
+Ultralytics are skipped when that optional runtime is unavailable.
 
 For a quick CUDA check independent of the package:
 
@@ -90,7 +92,7 @@ python -c "import torch; print(torch.cuda.is_available(), torch.cuda.device_coun
 `ultralytics` is in `requirements.txt`; if you skipped step 4, install it directly:
 
 ```bash
-pip install "ultralytics>=8.3.0"
+pip install "ultralytics>=8.4.0,<8.5.0"
 ```
 
 ### `parse_model` raises on `C3k2_WaveFADC_OP` (or another HODB layer)
@@ -110,7 +112,7 @@ All `tools/*.py` entry points already call `register_hodb_modules()` at import t
 
 ### CUDA out-of-memory during training
 
-- Lower `--batch` (try 16 or 8); HODB adds ≈ 0.5 M parameters and ≈ 1.2 GFLOPs over YOLOv11n, so memory pressure is close to the YOLOv11n baseline.
+- Lower `--batch` (try 16 or 8).
 - Disable MixUp (`--mixup 0` if your trainer exposes it) to reduce the augmentation pipeline footprint.
 - Use FP16 mixed precision (set inside the Ultralytics trainer via the `amp=True` argument).
 
@@ -190,4 +192,6 @@ The Dockerfile is provided as a convenience template; you may need to adjust the
 
 ---
 
-If you hit an installation problem not listed above, please open an [issue](https://github.com/YOUR_GITHUB_USER/YOLO11-HODB/issues) with your OS, GPU, driver and CUDA versions, and the full pip output.
+If you hit an installation problem not listed above, please open an
+[issue](https://github.com/DynaVLA/HODB/issues) with your OS, GPU, driver and
+CUDA versions, and the full pip output.

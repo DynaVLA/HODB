@@ -38,7 +38,7 @@ def parse_args():
     p.add_argument('--data', type=str, required=True,
                    help='Path to the dataset YAML (Ultralytics format)')
     p.add_argument('--split', type=str, default='val',
-                   choices=['val', 'test'],
+                   choices=['val', 'test', 'test_cross_season'],
                    help='Which split to evaluate on')
     p.add_argument('--imgsz', type=int, default=640)
     p.add_argument('--batch', type=int, default=16)
@@ -83,7 +83,7 @@ def main():
     print(f'mAP@50:95   : {metrics.box.map:.4f}')
     print(f'Precision   : {metrics.box.mp:.4f}')
     print(f'Recall      : {metrics.box.mr:.4f}')
-    # Per-class breakdown for the three grades
+
     if hasattr(metrics.box, 'maps'):
         names = ['A', 'B', 'C']
         for i, name in enumerate(names):

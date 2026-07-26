@@ -29,11 +29,11 @@ from ultralytics import YOLO  # noqa: E402
 
 
 GRADE_NAMES = ['A', 'B', 'C']
-# BGR for OpenCV-style colour codes
+
 GRADE_COLOURS = {
-    0: (40, 200, 40),     # A — green
-    1: (40, 220, 240),    # B — yellow
-    2: (40, 40, 240),     # C — red
+    0: (40, 200, 40),
+    1: (40, 220, 240),
+    2: (40, 40, 240),
 }
 
 
@@ -80,7 +80,7 @@ def main():
         project=args.project,
     )
 
-    # Summary counts per grade
+
     counts = {name: 0 for name in GRADE_NAMES}
     for r in results:
         if r.boxes is None or r.boxes.cls is None:

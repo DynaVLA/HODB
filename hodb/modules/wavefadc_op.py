@@ -1,38 +1,11 @@
-"""
-Wavelet-domain Frequency-Adaptive Dilated Convolution, Ordinal-Prior conditioned
-(WaveFADC-OP) with Descriptor-Gated Cross-Band Routing.
-
-=== 核心创新: 两层正交描述子调制 ===
-
-Layer 1 (子带内): SpatialAdaptiveDilation
-    在每个空间位置, 由 (φ, ρ) 驱动膨胀率的 softmax 混合.
-    控制 **空间尺度**: 大膨胀 ↔ 小膨胀.
-
-Layer 2 (子带间): DescriptorBandRouter
-    在每个空间位置, 由 (φ, ρ) 动态决定四个频带的贡献权重.
-    控制 **频率选择**: 低频 ↔ 高频.
-
-两层调制在正交维度 (空间尺度 × 频率) 上独立操作, 互不冲突:
-  - 子带内膨胀率选择: 给定频带内, 用多大的感受野处理;
-  - 子带间权重路由: 不同频带的特征占比多少.
-
-DescriptorBandRouter 设计要点:
-  - 使用 **sigmoid + 可学习下界** 而非 softmax, 保证梯度公平:
-    · softmax 的竞争机制会导致弱势频带梯度趋零 (强者愈强);
-    · sigmoid 独立门控, 每个频带都能接收到有效梯度;
-    · 可学习下界 (floor ∈ [0.05, 0.25]) 保证即使某频带被抑制,
-      仍有最低 5% 的贡献和梯度流通.
-  - 归一化保证总权重和为 1, 避免特征幅度膨胀.
-
-提升小波 Haar 初始化, 奇数空间尺寸自动截断.
-"""
+"""Wavelet-domain frequency-adaptive convolution with descriptor routing."""
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
 
 class LiftingWavelet(nn.Module):
-    """提升格式 2D 小波分解. Haar 初始化, 奇数尺寸安全."""
+    """Two-dimensional lifting decomposition with Haar initialisation."""
     def __init__(self, channels):
         super().__init__()
         self.predict_h = nn.Conv2d(channels, channels, 3, padding=1,
@@ -74,7 +47,7 @@ class LiftingWavelet(nn.Module):
 
 
 class SpatialAdaptiveDilation(nn.Module):
-    """子带内膨胀率自适应 (Layer 1)."""
+    """Mix candidate dilation rates within a wavelet band."""
     def __init__(self, in_ch, out_ch, candidates=(1, 2, 3, 4),
                  log_bp_init=0.0, log_br_init=0.0):
         super().__init__()
@@ -107,19 +80,7 @@ class SpatialAdaptiveDilation(nn.Module):
 
 
 class DescriptorBandRouter(nn.Module):
-    """
-    描述子引导的跨频带路由 (Layer 2).
-
-    使用 **sigmoid + 可学习下界** 替代 softmax:
-      gate_k = sigmoid(route_k) * (1 - floor) + floor
-      weight_k = gate_k / Σ_j gate_j
-
-    floor ∈ [floor_min, floor_max] (默认 [0.05, 0.25]):
-      - 保证每个频带至少获得 floor 的权重, 梯度始终可流通;
-      - 训练结束后若某频带被抑制, 其 gate 趋近 floor 而非 0.
-
-    route_net 最后一层 zero-init → 初始 sigmoid=0.5 → 均匀权重.
-    """
+    """Route descriptor-conditioned contributions across wavelet bands."""
     def __init__(self, num_bands=4, floor_min=0.05, floor_max=0.25):
         super().__init__()
         self.num_bands = num_bands
@@ -129,10 +90,8 @@ class DescriptorBandRouter(nn.Module):
             nn.SiLU(inplace=True),
             nn.Conv2d(16, num_bands, 1),
         )
-        # zero-init → sigmoid(0)=0.5 → 均匀起点
         nn.init.zeros_(self.route[-1].weight)
         nn.init.zeros_(self.route[-1].bias)
-        # 可学习下界, sigmoid 映射到 [floor_min, floor_max]
         self._floor_logit = nn.Parameter(torch.zeros(1))
         self.floor_min = floor_min
         self.floor_max = floor_max
@@ -149,27 +108,16 @@ class DescriptorBandRouter(nn.Module):
             F.interpolate(d_rho, (H, W), mode='bilinear', align_corners=False),
         ], dim=1)
 
-        raw = self.route(d)                              # [B, 4, H, W]
+        raw = self.route(d)
         floor = self.floor
-        gates = torch.sigmoid(raw) * (1 - floor) + floor  # [B, 4, H, W]
-        weights = gates / gates.sum(dim=1, keepdim=True)  # 归一化
+        gates = torch.sigmoid(raw) * (1 - floor) + floor
+        weights = gates / gates.sum(dim=1, keepdim=True)
 
         return [b * weights[:, i:i+1] for i, b in enumerate(bands)]
 
 
 class WaveFADC_OP(nn.Module):
-    """
-    WaveFADC-OP 主模块.
-
-    信息流:
-        x → LiftingWavelet → [LL, LH, HL, HH]
-              ↓ (Layer 1: 子带内)
-        SpatialAdaptiveDilation × 4  ← (φ, ρ)
-              ↓ (Layer 2: 子带间)
-        DescriptorBandRouter         ← (φ, ρ)
-              ↓
-        pixel_shuffle → 残差 → output
-    """
+    """Apply descriptor-conditioned spatial and frequency adaptation."""
     def __init__(self, in_ch, out_ch):
         super().__init__()
         self.wavelet = LiftingWavelet(in_ch)

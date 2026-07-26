@@ -3,7 +3,7 @@ Inference-time post-processing for YOLO11-HODB.
 
 DFL decoding -> dist2bbox -> class-aware NMS.
 
-Note: under the bidirectional copula, the same fruit instance may
+Note: under cross-branch logit coupling, the same fruit instance may
 receive different per-scale predictions because the cross-branch
 coupling acts independently at each scale. The class-aware NMS used
 here keeps the highest-confidence prediction per class; if cross-
@@ -58,10 +58,10 @@ def inference_postprocess(boxes_per_scale, probs_per_scale,
                 torch.arange(H, device=prob_pred.device),
                 torch.arange(W, device=prob_pred.device),
                 indexing='ij')
-            grid = torch.stack([xv, yv], dim=0).float()  # [2, H, W]
+            grid = torch.stack([xv, yv], dim=0).float()
 
-            prob = prob_pred[b]                          # [3, H, W]
-            conf, cls = prob.max(dim=0)                  # [H, W]
+            prob = prob_pred[b]
+            conf, cls = prob.max(dim=0)
             mask = conf > conf_thresh
             if mask.sum() == 0:
                 continue
@@ -69,11 +69,11 @@ def inference_postprocess(boxes_per_scale, probs_per_scale,
             reg_max = box_pred.shape[1] // 4
             bp = box_pred[b].view(4, reg_max, H, W)
 
-            # DFL: softmax -> expected distance
+
             dfl_weight = torch.arange(reg_max, device=bp.device,
                                       dtype=torch.float32)
             dist = (F.softmax(bp, dim=1) * dfl_weight.view(1, -1, 1, 1)
-                    ).sum(dim=1)  # [4, H, W]
+                    ).sum(dim=1)
 
             cx = (grid[0] + 0.5) * stride
             cy = (grid[1] + 0.5) * stride
@@ -82,7 +82,7 @@ def inference_postprocess(boxes_per_scale, probs_per_scale,
             x2 = cx + dist[2] * stride
             y2 = cy + dist[3] * stride
 
-            det_boxes = torch.stack([x1, y1, x2, y2], dim=-1)  # [H, W, 4]
+            det_boxes = torch.stack([x1, y1, x2, y2], dim=-1)
             det_boxes = det_boxes[mask]
             det_conf = conf[mask]
             det_cls = cls[mask]

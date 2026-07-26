@@ -1,40 +1,12 @@
-"""
-Joint training loss for YOLO11-HODB.
-
-Total loss::
-
-    L = L_box                                  # CIoU + DFL (computed externally)
-      + L_ord                                  # ordinal BCE (includes bidirectional copula)
-      + L_ano                                  # anomaly BCE (includes bidirectional copula)
-      + lam_defect   * L_defect                # defect-subtype CE
-      + lam_manifold * L_manifold              # OOM joint supervision
-          | variational : anneal * lam_kl * KL + lam_fg * focal
-          | deterministic: phi_MSE + rho_MSE + lam_fg * focal
-      + lam_cons   * L_cons                    # u_ord <-> d_phi consistency
-      + lam_probe  * L_probe                   # auxiliary probe alignment
-      + lam_route  * L_route                   # auxiliary routing supervision
-
-Key interfaces
---------------
-OOM        : forward(x, return_dist_params=True) -> (d_global, dist_params)
-Detect-HOD : forward(x, d_global=d_global) -> outputs    (d_global is structurally required)
-OGF-MR     : forward(x, d, return_probe_loss=True, label_map=lm)
-             -> (out, {"probe_loss", "route_aux_loss"})
-
-``compute_total_loss`` accepts a ``disable`` set so loss terms can
-be turned off individually for ablation studies.
-"""
+"""Joint HODB loss components and ablation controls."""
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
 
-# ---------------------------------------------------------------------------
-# Component losses
-# ---------------------------------------------------------------------------
 def compute_ordinal_bce(ordinal_logits, label_map, strides=None, img_shape=None):
     """Binary CE on A/B regions. ``ordinal_logits`` already includes
-    the bidirectional copula correction ``ord_base + gamma_a2o * eta_base``.
+    the cross-branch correction ``ord_base + gamma_a2o * eta_base``.
     """
     if not ordinal_logits:
         return torch.tensor(0.0, device=label_map.device
@@ -59,7 +31,7 @@ def compute_ordinal_bce(ordinal_logits, label_map, strides=None, img_shape=None)
 def compute_anomaly_bce(anomaly_logits, label_map, strides=None, img_shape=None,
                         pos_weight_c=3.0):
     """Binary CE on the full foreground set with C as the positive class.
-    Includes the bidirectional copula correction
+    Includes the cross-branch correction
     ``eta_base + gamma_o2a * ord_base``.
     """
     if not anomaly_logits:
@@ -88,7 +60,7 @@ def compute_defect_ce(defect_logits, label_map, defect_sub_map, strides=None):
     via ``cross_entropy(..., ignore_index=-1)``.
     """
     if not defect_logits:
-        # No scales — return a tensor zero on a sensible device
+
         return torch.tensor(0.0, device=label_map.device
                             if hasattr(label_map, 'device')
                             else 'cpu')
@@ -98,10 +70,85 @@ def compute_defect_ce(defect_logits, label_map, defect_sub_map, strides=None):
     for logit in defect_logits:
         sm = F.interpolate(defect_sub_map.float(), size=logit.shape[-2:],
                            mode='nearest').long().squeeze(1)
+        lm = F.interpolate(
+            label_map.float(), size=logit.shape[-2:], mode="nearest"
+        ).long().squeeze(1)
+        sm = torch.where(lm == 2, sm, torch.full_like(sm, -1))
         loss = F.cross_entropy(logit, sm, ignore_index=-1, reduction='mean')
         if torch.isfinite(loss):
             total = total + loss
             count += 1
+    return total / max(count, 1)
+
+
+def compute_prototype_manifold_loss(
+        cls_feats, prototypes, defect_sub_map, margin=1.0):
+    """Prototype separation plus Grade-C subtype alignment.
+
+    Distances are averaged over the feature dimension, matching the
+    dimension-normalised distance used by Detect-HOD.
+    """
+    if prototypes is None:
+        device = cls_feats[0].device if cls_feats else defect_sub_map.device
+        return torch.tensor(0.0, device=device)
+
+    K, D = prototypes.shape
+    if K > 1:
+        pair_dist = (
+            (prototypes[:, None, :] - prototypes[None, :, :]) ** 2
+        ).mean(dim=-1)
+        pair_mask = torch.triu(
+            torch.ones(K, K, dtype=torch.bool, device=prototypes.device),
+            diagonal=1,
+        )
+        separation = F.relu(margin - pair_dist[pair_mask]).sum() / (K ** 2)
+    else:
+        separation = prototypes.sum() * 0.0
+
+    alignment_terms = []
+    for feat in cls_feats or []:
+        subtype = F.interpolate(
+            defect_sub_map.float(),
+            size=feat.shape[-2:],
+            mode="nearest",
+        ).long().squeeze(1)
+        valid = (subtype >= 0) & (subtype < K)
+        if valid.any():
+            vectors = feat.permute(0, 2, 3, 1)[valid]
+            targets = prototypes[subtype[valid]]
+            alignment_terms.append(((vectors - targets) ** 2).mean(dim=1).mean())
+
+    alignment = (
+        sum(alignment_terms) / len(alignment_terms)
+        if alignment_terms
+        else prototypes.sum() * 0.0
+    )
+    return separation + alignment
+
+
+def compute_route_bce(route_logits, label_map, target_c=0.8, target_ab=0.2):
+    """Descriptor-routing BCE over foreground pixels."""
+    if not route_logits:
+        return torch.tensor(0.0, device=label_map.device)
+
+    total = torch.tensor(0.0, device=route_logits[0].device)
+    count = 0
+    for logit in route_logits:
+        lm = F.interpolate(
+            label_map.float(), size=logit.shape[-2:], mode="nearest"
+        ).to(logit.device)
+        foreground = (lm != -1).float()
+        if foreground.sum() < 1:
+            continue
+        target = (
+            (lm == 2).float() * target_c
+            + ((lm == 0) | (lm == 1)).float() * target_ab
+        )
+        loss = F.binary_cross_entropy_with_logits(
+            logit, target, reduction="none"
+        )
+        total = total + (loss * foreground).sum() / (foreground.sum() + 1e-6)
+        count += 1
     return total / max(count, 1)
 
 
@@ -124,12 +171,10 @@ def compute_u_phi_consistency(u_ord, d_global, feat_ref):
     return -(proj_n * d_n).mean()
 
 
-# ---------------------------------------------------------------------------
-# Total loss
-# ---------------------------------------------------------------------------
 def compute_total_loss(outputs, d_global, gt, strides=(8, 16, 32),
                        lam_manifold=0.5, lam_cons=0.1, lam_probe=0.1,
                        lam_defect=0.2, lam_route=0.05,
+                       lam_kl=0.01, lam_fg=1.0,
                        kl_anneal=1.0, disable=None):
     """
     Aggregate the full joint loss.
@@ -140,7 +185,7 @@ def compute_total_loss(outputs, d_global, gt, strides=(8, 16, 32),
         Detection-head output dict, expected to contain
         ``ordinal_logit``, ``anomaly_logit``, ``defect_logits``,
         ``u_ord_param``, ``cls_feats``, ``probe_losses``,
-        ``route_aux_losses`` and optionally ``dist_params``.
+        ``route_logits`` and optionally ``dist_params``.
     d_global : torch.Tensor
         OOM descriptor field, ``[B, >=3, H_oom, W_oom]``.
     gt : dict
@@ -152,16 +197,16 @@ def compute_total_loss(outputs, d_global, gt, strides=(8, 16, 32),
     disable : set of str or None
         Loss-term switches for ablation. Members of
         ``{"manifold", "cons", "probe", "defect", "route",
-        "ord", "ano"}``.
+        "kl", "fg", "ord", "ano"}``.
     """
-    # Imported lazily to avoid a circular import at package init
-    from .modules.oom import manifold_loss
+
+    from .modules.oom import fg_focal_loss, structured_kl_loss
 
     disable = disable or set()
     dev = d_global.device
     zero = torch.tensor(0.0, device=dev)
 
-    L_box = zero  # CIoU + DFL is computed by the external YOLO loss
+    L_box = zero
 
     L_ord = compute_ordinal_bce(
         outputs["ordinal_logit"], gt["label_map"], strides, None
@@ -176,13 +221,27 @@ def compute_total_loss(outputs, d_global, gt, strides=(8, 16, 32),
         gt["defect_sub_map"], strides
     ) if "defect" not in disable else zero
 
-    if "manifold" not in disable:
-        dist_params = outputs.get("dist_params", None)
-        L_manifold = manifold_loss(d_global, gt["label_map"],
-                                   dist_params=dist_params,
-                                   kl_anneal=kl_anneal)
+    defect_sub_map = gt.get("defect_sub_map")
+    if "manifold" not in disable and defect_sub_map is not None:
+        L_manifold = compute_prototype_manifold_loss(
+            outputs.get("cls_feats", []),
+            outputs.get("prototypes"),
+            defect_sub_map,
+        )
     else:
         L_manifold = zero
+
+    dist_params = outputs.get("dist_params")
+    if "kl" not in disable and dist_params is not None:
+        L_kl = structured_kl_loss(*dist_params, label_map=gt["label_map"])
+    else:
+        L_kl = zero
+
+    L_fg = (
+        fg_focal_loss(d_global[:, 2:3], gt["label_map"])
+        if "fg" not in disable
+        else zero
+    )
 
     L_cons = compute_u_phi_consistency(
         outputs["u_ord_param"], d_global, outputs["cls_feats"][-1]
@@ -193,14 +252,17 @@ def compute_total_loss(outputs, d_global, gt, strides=(8, 16, 32),
                if probe_losses and "probe" not in disable
                else zero)
 
-    route_losses = outputs.get("route_aux_losses", [])
-    L_route = (sum(route_losses) / len(route_losses)
-               if route_losses and "route" not in disable
-               else zero)
+    L_route = (
+        compute_route_bce(outputs.get("route_logits", []), gt["label_map"])
+        if "route" not in disable
+        else zero
+    )
 
     return (L_box + L_ord + L_ano
             + lam_defect * L_defect
             + lam_manifold * L_manifold
             + lam_cons * L_cons
             + lam_probe * L_probe
-            + lam_route * L_route)
+            + lam_route * L_route
+            + kl_anneal * lam_kl * L_kl
+            + lam_fg * L_fg)

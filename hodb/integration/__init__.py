@@ -23,22 +23,25 @@ Public API
     Drop-in replacement for ``ultralytics.nn.tasks.parse_model`` that
     handles the five HODB module types.
 
-All factory functions are lazy: they only import Ultralytics at the
-moment the class is requested, so the core ``hodb`` package can be
-imported without Ultralytics installed (e.g. for module-level smoke
-tests).
+The integration classes are defined at module scope so checkpoints and
+worker processes can serialize them. When Ultralytics is unavailable,
+their accessors raise a focused import error while the core HODB modules
+remain importable.
 """
 from .parse_model import hodb_parse_model
 from .loss_yolo import HODBLoss
 
-# These return the actual classes, but defer the ultralytics imports
-from .model import get_hodb_detection_model_cls
-from .dataset import get_hodb_dataset_class
-from .trainer import get_hodb_trainer_class
+
+from .model import HODBDetectionModel, get_hodb_detection_model_cls
+from .dataset import HODBDataset, get_hodb_dataset_class
+from .trainer import HODBDetectionTrainer, get_hodb_trainer_class
 
 __all__ = [
     "hodb_parse_model",
     "HODBLoss",
+    "HODBDetectionModel",
+    "HODBDataset",
+    "HODBDetectionTrainer",
     "get_hodb_detection_model_cls",
     "get_hodb_dataset_class",
     "get_hodb_trainer_class",

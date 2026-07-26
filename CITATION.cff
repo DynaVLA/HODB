@@ -1,15 +1,28 @@
 cff-version: 1.2.0
 title: >-
-  YOLO11-HODB: Real-time on-tree grading of Korla fragrant pears via
-  a shared ordinal–anomaly descriptor field
+  HODB: Real-time on-tree Korla pear grading with a shared
+  ordinal–anomaly descriptor field
 message: >-
   If you use this software or the accompanying KPR-3 dataset,
   please cite the following work.
 type: software
 authors:
-  - given-names: Anonymous
+  - given-names: Bingyu
+    family-names: Cao
+  - given-names: Peng
+    family-names: Zhou
+  - given-names: Zhikai
+    family-names: Yang
+  - given-names: Wei
+    family-names: Chen
+  - given-names: Yingchao
+    family-names: Wang
+  - given-names: Mingqi
+    family-names: Kan
+  - given-names: Haiyong
+    family-names: Chen
 license: AGPL-3.0
-repository-code: 'https://github.com/YOUR_GITHUB_USER/YOLO11-HODB'
+repository-code: 'https://github.com/DynaVLA/HODB'
 abstract: >-
   On-tree grading of Korla fragrant pears (Pyrus sinkiangensis Yü)
   requires a single lightweight network to deliver two heterogeneous
@@ -25,7 +38,7 @@ abstract: >-
   bias, sigmoid routing and FiLM modulation), and the detection head
   applies a nested-sigmoid composition that guarantees probability
   normalisation and hierarchical rank consistency algebraically.
-  The full model reaches 94.0 percent mAP@50 on KPR-3, 5.5 points
+  The full model reaches 94.0 percent mAP@50 on KPR-3, 5.4 points
   above YOLOv11n, and sustains 42 FPS pipelined throughput at
   INT8 on a Jetson Orin Nano 8 GB under the 15 W power mode.
 keywords:
@@ -39,9 +52,21 @@ keywords:
 preferred-citation:
   type: article
   title: >-
-    Real-time on-tree grading of Korla fragrant pears via a shared
+    Real-time on-tree Korla pear grading with a shared
     ordinal–anomaly descriptor field
   authors:
-    - given-names: Anonymous
+    - given-names: Bingyu
+      family-names: Cao
+    - given-names: Peng
+      family-names: Zhou
+    - given-names: Zhikai
+      family-names: Yang
+    - given-names: Wei
+      family-names: Chen
+    - given-names: Yingchao
+      family-names: Wang
+    - given-names: Mingqi
+      family-names: Kan
+    - given-names: Haiyong
+      family-names: Chen
   year: 2026
-  notes: Manuscript under review.

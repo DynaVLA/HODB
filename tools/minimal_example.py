@@ -1,5 +1,5 @@
 """
-Minimal end-to-end example for YOLO11-HODB.
+Minimal end-to-end example for HODB.
 
 Demonstrates the full training pipeline with **no real dataset**: it
 generates a handful of random images on the fly, runs three full
@@ -38,10 +38,10 @@ from hodb.integration.loss_yolo import HODBLoss
 
 def main():
     print("=" * 70)
-    print("YOLO11-HODB minimal example")
+    print("HODB minimal example")
     print("=" * 70)
 
-    # 1. Build the model from the bundled YAML
+
     yaml_path = str(Path(__file__).resolve().parent.parent
                     / "cfg" / "yolo11-HODB.yaml")
     HODBDetectionModel = get_hodb_detection_model_cls()
@@ -53,30 +53,30 @@ def main():
 
     model.train()
 
-    # 2. Construct fake batches
+
     torch.manual_seed(42)
     B, H, W = 2, 640, 640
     batches = []
     for step in range(3):
-        bboxes = torch.rand(3, 4) * 0.6 + 0.2     # 3 boxes per batch, all valid
-        bboxes[:, 2:] = bboxes[:, 2:].clamp(0.1, 0.4)  # w,h
+        bboxes = torch.rand(3, 4) * 0.6 + 0.2
+        bboxes[:, 2:] = bboxes[:, 2:].clamp(0.1, 0.4)
         batches.append({
             "img": torch.randn(B, 3, H, W),
             "batch_idx": torch.tensor([0., 0., 1.]),
             "cls": torch.tensor([0., 2., 1.]),
             "bboxes": bboxes,
-            # Per-pixel defect-subtype map at P3 stride
+
             "defect_sub_map": torch.full(
                 (B, 1, H // 8, W // 8), -1, dtype=torch.long),
         })
 
-    # Mark a small patch as the russet subtype (=0) inside the C box
+
     batches[0]["defect_sub_map"][1, 0, 30:50, 30:50] = 0
 
     optimiser = torch.optim.SGD(model.parameters(), lr=0.01,
                                 momentum=0.937, weight_decay=5e-4)
 
-    # 3. Three training steps
+
     print("\nRunning three training steps...")
     print(f"  {'step':>4}  {'box':>8}  {'dfl':>8}  {'ord':>8}  "
           f"{'ano':>8}  {'defect':>8}  {'hodb_aux':>8}  {'total':>8}")
@@ -87,7 +87,7 @@ def main():
         total.backward()
         optimiser.step()
 
-        # Advance KL annealing manually to mimic an epoch boundary
+
         if step == 1 and model.criterion is not None:
             model.criterion.set_kl_anneal(0.1)
         elif step == 2 and model.criterion is not None:
